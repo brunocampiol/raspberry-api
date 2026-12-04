@@ -25,6 +25,7 @@ using RaspberryPi.Infrastructure.Interfaces;
 using RaspberryPi.Infrastructure.Models.Options;
 using RaspberryPi.Infrastructure.Services;
 using System.Text;
+using System.Threading.RateLimiting;
 
 const string _corsPolicyName = "corsPolicy";
 var builder = WebApplication.CreateBuilder(args);
@@ -92,6 +93,28 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(
+        httpContext =>
+        {
+            var partitionKey =
+                httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey,
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    AutoReplenishment = true,
+                    PermitLimit = 100,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0
+                });
+        });
+});
+
 builder.Services.AddDbContext<RaspberryDbContext>(options => options.UseSqlite(connectionString));
 
 builder.Services.AddOpenApi(options =>
@@ -149,6 +172,8 @@ builder.Services.AddAuthentication(x =>
     };
 });
 
+builder.Services.AddAuthorization();
+
 builder.Services.AddHttpClient();
 
 //if (builder.Environment.IsProduction())
@@ -188,24 +213,12 @@ builder.Services.AddTransient<IGeoLocationProvider, IpGeoLocationInfraService>()
 builder.Services.AddTransient<IGeoLocationProvider, ApiIpGeoLocationInfraService>();
 builder.Services.AddTransient<IGeoLocationProvider, Ip2LocationGeoLocationInfraService>();
 // Repositories
-builder.Services.AddScoped<RaspberryDbContext>();
 builder.Services.AddScoped<IFeedbackMessageRepository, FeedbackMessageRepository>();
 builder.Services.AddScoped<IGeoLocationRepository, GeoLocationRepository>();
 builder.Services.AddScoped<IFactRepository, FactRepository>();
 builder.Services.AddScoped<IEmailOutboxRepository, EmailOutboxRepository>();
 
 var app = builder.Build();
-
-app.UseMiddleware<ExceptionNotificationMiddleware>();
-
-MethodTimeLogger.Logger = app.Logger;
-
-if (app.Environment.IsDevelopment())
-{
-    using var scope = app.Services.CreateScope();
-    var db = scope.ServiceProvider.GetRequiredService<RaspberryDbContext>();
-    await db.Database.EnsureCreatedAsync();
-}
 
 var fh = new ForwardedHeadersOptions
 {
@@ -218,7 +231,6 @@ var fh = new ForwardedHeadersOptions
 
 fh.KnownProxies.Add(System.Net.IPAddress.Loopback);
 fh.KnownProxies.Add(System.Net.IPAddress.IPv6Loopback);
-
 
 app.UseForwardedHeaders(fh);
 
@@ -237,10 +249,22 @@ app.Use((ctx, next) =>
     return next();
 });
 
+app.UseMiddleware<ExceptionNotificationMiddleware>();
+
+MethodTimeLogger.Logger = app.Logger;
+
+if (app.Environment.IsDevelopment())
+{
+    using var scope = app.Services.CreateScope();
+    var db = scope.ServiceProvider.GetRequiredService<RaspberryDbContext>();
+    await db.Database.EnsureCreatedAsync();
+}
+
 //app.UseHttpsRedirection();
 app.UseCors(_corsPolicyName);
 //app.UseAuthentication();
 //app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapOpenApi();
 app.UseSwaggerUI(options =>
